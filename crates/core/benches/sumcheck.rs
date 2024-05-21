@@ -1,3 +1,5 @@
+// Copyright 2024 Ulvetanna Inc.
+
 use binius_core::{
 	challenger::HashChallenger,
 	oracle::{CommittedBatchSpec, CommittedId, CompositePolyOracle, MultilinearOracleSet},
@@ -232,8 +234,7 @@ fn sumcheck_128b_monomial_basis_with_arc(c: &mut Criterion) {
 	}
 }
 
-/// Given a sumcheck witness and a domain, make sumcheck claim
-/// REQUIRES: Composition is the product composition
+/// Given a sumcheck witness poly, make sumcheck claim
 pub fn make_sumcheck_claim<F, C, M>(
 	poly: &MultilinearComposite<F, C, M>,
 ) -> Result<SumcheckClaim<F>, SumcheckError>

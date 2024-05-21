@@ -1,0 +1,286 @@
+// Copyright 2024 Ulvetanna Inc.
+
+use binius_core::{
+	challenger::HashChallenger,
+	oracle::{CommittedBatchSpec, CommittedId, CompositePolyOracle, MultilinearOracleSet},
+	polynomial::{
+		CompositionPoly, EvaluationDomain, MultilinearComposite, MultilinearExtension,
+		MultilinearPoly,
+	},
+	protocols::{
+		test_utils::{transform_poly, TestProductComposition},
+		zerocheck::{prove, Error as ZerocheckError, ZerocheckClaim},
+	},
+};
+use binius_field::{
+	BinaryField128b, BinaryField128bPolyval, BinaryField1b, BinaryField8b, ExtensionField, Field,
+	PackedField, TowerField,
+};
+use binius_hash::GroestlHasher;
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use rand::{rngs::ThreadRng, thread_rng};
+use std::{fmt::Debug, mem, sync::Arc};
+
+fn zerocheck_128b_over_1b(c: &mut Criterion) {
+	zerocheck_128b_with_switchover::<BinaryField1b>(c, "Zerocheck 128b over 1b", 8)
+}
+
+fn zerocheck_128b_over_8b(c: &mut Criterion) {
+	zerocheck_128b_with_switchover::<BinaryField8b>(c, "Zerocheck 128b over 8b", 7)
+}
+
+fn zerocheck_128b_tower_basis(c: &mut Criterion) {
+	zerocheck_128b_with_switchover::<BinaryField128b>(c, "Zerocheck 128b tower basis", 1)
+}
+
+// Helper function that makes n_multilinears MultilinearExtensions in such a way that over
+// the product composition, any hypercube evaluation will be zero.
+fn make_multilinears<P: PackedField>(
+	rng: &mut ThreadRng,
+	n_vars: usize,
+	n_multilinears: usize,
+) -> Vec<MultilinearExtension<'static, P>> {
+	if (1 << n_vars) % P::WIDTH != 0 {
+		panic!("(1 << n_vars) must be divisible by P::WIDTH");
+	}
+
+	let n_packed_values = (1 << n_vars) / P::WIDTH;
+	let mut multilinears = Vec::with_capacity(n_multilinears);
+	for j in 0..n_multilinears {
+		let mut values = vec![P::default(); n_packed_values];
+		for i in 0..(1 << n_vars) {
+			if i % n_multilinears != j {
+				let packed_idx = i / P::WIDTH;
+				let scalar_idx = i % P::WIDTH;
+				if i % n_multilinears != j {
+					values[packed_idx].set(scalar_idx, <P::Scalar as Field>::random(&mut *rng));
+				}
+			}
+		}
+		let multilinear = MultilinearExtension::from_values(values).unwrap();
+		multilinears.push(multilinear);
+	}
+	multilinears
+}
+
+fn zerocheck_128b_with_switchover<P>(c: &mut Criterion, id: &str, switchover: usize)
+where
+	P: PackedField + Debug,
+	BinaryField128b: ExtensionField<P::Scalar>,
+{
+	type FTower = BinaryField128b;
+
+	let n_multilinears = 3;
+	let composition = TestProductComposition::new(n_multilinears);
+
+	let domain = EvaluationDomain::<FTower>::new(n_multilinears + 1).unwrap();
+
+	let mut rng = thread_rng();
+
+	let mut group = c.benchmark_group(id);
+	for &n_vars in [13, 14, 15, 16].iter() {
+		let n = 1 << n_vars;
+		let composition_n_vars = <_ as CompositionPoly<FTower>>::n_vars(&composition);
+		group.throughput(Throughput::Bytes(
+			(n * composition_n_vars * mem::size_of::<FTower>()) as u64,
+		));
+		group.bench_with_input(BenchmarkId::from_parameter(n_vars), &n_vars, |b, &n_vars| {
+			let multilinears = make_multilinears::<P>(&mut rng, n_vars, composition_n_vars);
+			let multilinears = multilinears
+				.into_iter()
+				.map(|m| m.specialize_arc_dyn::<FTower>())
+				.collect::<Vec<_>>();
+
+			let poly =
+				MultilinearComposite::new(n_vars, composition.clone(), multilinears).unwrap();
+
+			let zerocheck_claim = make_zerocheck_claim(&poly).unwrap();
+			let zerocheck_witness = poly;
+			let prove_challenger = <HashChallenger<_, GroestlHasher<_>>>::new();
+
+			b.iter(|| {
+				prove::<FTower, FTower, _, _>(
+					&zerocheck_claim,
+					zerocheck_witness.clone(),
+					&domain,
+					prove_challenger.clone(),
+					|_| switchover,
+				)
+			});
+		});
+	}
+}
+
+fn zerocheck_128b_monomial_basis(c: &mut Criterion) {
+	type FTower = BinaryField128b;
+	type FPolyval = BinaryField128bPolyval;
+
+	let n_multilinears = 3;
+	let composition = TestProductComposition::new(n_multilinears);
+
+	let domain =
+		EvaluationDomain::<FPolyval>::new_isomorphic::<FTower>(n_multilinears + 1).unwrap();
+
+	let mut rng = thread_rng();
+
+	let mut group = c.benchmark_group("Zerocheck 128b monomial basis (A * B * C)");
+	for &n_vars in [13, 14, 15, 16].iter() {
+		let n = 1 << n_vars;
+		let composition_n_vars = <_ as CompositionPoly<FTower>>::n_vars(&composition);
+		group.throughput(Throughput::Bytes(
+			(n * composition_n_vars * mem::size_of::<FTower>()) as u64,
+		));
+		group.bench_with_input(BenchmarkId::from_parameter(n_vars), &n_vars, |b, &n_vars| {
+			let multilinears = make_multilinears::<FTower>(&mut rng, n_vars, composition_n_vars);
+
+			let poly = MultilinearComposite::new(
+				n_vars,
+				composition.clone(),
+				multilinears
+					.iter()
+					.map(|multilin| multilin.to_ref().specialize())
+					.collect(),
+			)
+			.unwrap();
+
+			let zerocheck_witness = MultilinearComposite::new(
+				n_vars,
+				composition.clone(),
+				multilinears
+					.iter()
+					.map(|multilin| {
+						transform_poly::<_, FPolyval>(multilin.to_ref())
+							.unwrap()
+							.specialize_arc_dyn()
+					})
+					.collect(),
+			)
+			.unwrap();
+
+			let zerocheck_claim = make_zerocheck_claim(&poly).unwrap();
+			let prove_challenger = <HashChallenger<_, GroestlHasher<_>>>::new();
+
+			b.iter(|| {
+				prove::<FTower, FPolyval, _, _>(
+					&zerocheck_claim,
+					zerocheck_witness.clone(),
+					&domain,
+					prove_challenger.clone(),
+					|_| 1,
+				)
+			});
+		});
+	}
+}
+
+fn zerocheck_128b_monomial_basis_with_arc(c: &mut Criterion) {
+	type FTower = BinaryField128b;
+	type FPolyval = BinaryField128bPolyval;
+
+	let n_multilinears = 3;
+	let composition = TestProductComposition::new(n_multilinears);
+
+	let domain =
+		EvaluationDomain::<FPolyval>::new_isomorphic::<FTower>(n_multilinears + 1).unwrap();
+
+	let mut rng = thread_rng();
+
+	let mut group = c.benchmark_group("Zerocheck 128b monomial basis with Arc (A * B * C)");
+	for &n_vars in [13, 14, 15, 16].iter() {
+		let n = 1 << n_vars;
+		let composition_n_vars = <_ as CompositionPoly<FTower>>::n_vars(&composition);
+		group.throughput(Throughput::Bytes(
+			(n * composition_n_vars * mem::size_of::<FTower>()) as u64,
+		));
+		group.bench_with_input(BenchmarkId::from_parameter(n_vars), &n_vars, |b, &n_vars| {
+			let multilinears = make_multilinears::<FTower>(&mut rng, n_vars, composition_n_vars);
+
+			let poly = MultilinearComposite::new(
+				n_vars,
+				composition.clone(),
+				multilinears
+					.iter()
+					.map(|multilin| multilin.to_ref().specialize::<FTower>())
+					.collect(),
+			)
+			.unwrap();
+			let prover_poly = MultilinearComposite::new(
+				n_vars,
+				composition.clone(),
+				multilinears
+					.iter()
+					.map(|multilin| {
+						transform_poly::<_, FPolyval>(multilin.to_ref())
+							.unwrap()
+							.specialize()
+					})
+					.collect(),
+			)
+			.unwrap();
+
+			let multilinears = prover_poly
+				.multilinears
+				.into_iter()
+				.map(|multilin| multilin.upcast_arc_dyn())
+				.collect::<Vec<_>>();
+
+			let prover_poly: MultilinearComposite<
+				FPolyval,
+				_,
+				Arc<dyn MultilinearPoly<FPolyval> + Send + Sync>,
+			> = MultilinearComposite::new(n_vars, composition.clone(), multilinears).unwrap();
+
+			let zerocheck_claim = make_zerocheck_claim(&poly).unwrap();
+			let prove_challenger = <HashChallenger<_, GroestlHasher<_>>>::new();
+
+			b.iter(|| {
+				prove(
+					&zerocheck_claim,
+					prover_poly.clone(),
+					&domain,
+					prove_challenger.clone(),
+					|_| 1,
+				)
+			});
+		});
+	}
+}
+
+/// Given a zerocheck witness, make zerocheck claim
+pub fn make_zerocheck_claim<F, C, M>(
+	poly: &MultilinearComposite<F, C, M>,
+) -> Result<ZerocheckClaim<F>, ZerocheckError>
+where
+	F: TowerField,
+	M: MultilinearPoly<F>,
+	C: CompositionPoly<F> + Clone + 'static,
+{
+	// Setup poly_oracle
+	let mut oracles = MultilinearOracleSet::new();
+	let batch_id = oracles.add_committed_batch(CommittedBatchSpec {
+		n_vars: poly.n_vars(),
+		n_polys: poly.n_multilinears(),
+		tower_level: F::TOWER_LEVEL,
+	});
+	let inner = (0..poly.n_multilinears())
+		.map(|index| oracles.committed_oracle(CommittedId { batch_id, index }))
+		.collect::<Vec<_>>();
+	let composite_poly =
+		CompositePolyOracle::new(poly.n_vars(), inner, poly.composition.clone()).unwrap();
+
+	let zerocheck_claim = ZerocheckClaim {
+		poly: composite_poly,
+	};
+
+	Ok(zerocheck_claim)
+}
+
+criterion_group!(
+	zerocheck,
+	zerocheck_128b_tower_basis,
+	zerocheck_128b_monomial_basis,
+	zerocheck_128b_monomial_basis_with_arc,
+	zerocheck_128b_over_1b,
+	zerocheck_128b_over_8b
+);
+criterion_main!(zerocheck);
