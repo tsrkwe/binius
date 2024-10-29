@@ -64,9 +64,9 @@ mod field_types {
 
 #[cfg(all(feature = "aes-tower", not(feature = "fp-tower")))]
 mod field_types {
-	use binius_field::{AESTowerField128b, AESTowerField8b, PackedEAESTowerField1x128b};
+	use binius_field::{AESTowerField128b, AESTowerField8b, PackedAESBinaryField1x128b};
 	pub type FW = AESTowerField128b;
-	pub type PW = PackedEAESTowerField1x128b;
+	pub type PW = PackedAESBinaryField1x128b;
 	pub type FBase = AESTowerField8b;
 	pub type FDomain = AESTowerField8b;
 	pub type DomainFieldWithStep = AESTowerField8b;
@@ -588,7 +588,8 @@ where
 		switchover_fn,
 		zerocheck_challenges.as_slice(),
 		&backend,
-	)?;
+	)?
+	.into_regular_zerocheck()?;
 
 	let (sumcheck_output, zerocheck_proof) =
 		sumcheck::prove::batch_prove(vec![prover], &mut iso_challenger)?;
