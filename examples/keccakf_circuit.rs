@@ -2,8 +2,10 @@
 
 use anyhow::Result;
 use binius_circuits::builder::ConstraintSystemBuilder;
-use binius_core::{challenger::new_hasher_challenger, constraint_system};
-use binius_field::{arch::OptimalUnderlier128b, BinaryField128b, BinaryField32b, BinaryField8b};
+use binius_core::{
+	challenger::new_hasher_challenger, constraint_system, tower::CanonicalTowerFamily,
+};
+use binius_field::{arch::OptimalUnderlier128b, BinaryField128b, BinaryField8b};
 use binius_hal::make_portable_backend;
 use binius_hash::{GroestlDigestCompression, GroestlHasher};
 use binius_math::DefaultEvaluationDomainFactory;
@@ -57,9 +59,7 @@ fn main() -> Result<()> {
 
 	let proof = constraint_system::prove::<
 		U,
-		BinaryField128b,
-		BinaryField8b,
-		BinaryField32b,
+		CanonicalTowerFamily,
 		_,
 		_,
 		GroestlHasher<BinaryField128b>,
@@ -76,7 +76,7 @@ fn main() -> Result<()> {
 		&backend,
 	)?;
 
-	constraint_system::verify::<BinaryField128b, BinaryField8b, BinaryField32b, _, _, _, _, _, _>(
+	constraint_system::verify::<U, CanonicalTowerFamily, _, _, _, _, _>(
 		&constraint_system,
 		args.log_inv_rate as usize,
 		SECURITY_BITS,
